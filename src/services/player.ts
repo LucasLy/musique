@@ -1,4 +1,6 @@
 import {VoiceChannel} from 'discord.js';
+import {randomUUID} from 'crypto';
+import {EventEmitter} from 'events';
 import {Readable} from 'stream';
 import hasha from 'hasha';
 import {WriteStream} from 'fs-capacitor';
@@ -24,9 +26,13 @@ import {
   STATUS,
   type AgeRestrictedFallbackResolver,
   type PlayerEvents,
+  type QueueChangeReason,
   type QueuedPlaylist,
   type QueuedSong,
+  type QueuedSongInput,
+  type RequestSource,
   type SongMetadata,
+  type TrackChangeReason,
 } from './player-types.js';
 import {destroyVoiceConnection, recoverVoiceConnection} from './voice-connection-recovery.js';
 import debug from '../utils/debug.js';
@@ -36,17 +42,41 @@ import {getYouTubeMediaSource, YtDlpMediaUnavailableError} from '../utils/yt-dlp
 import {Setting} from '@prisma/client';
 
 export {DEFAULT_VOLUME, MediaSource, STATUS};
-export type {AgeRestrictedFallbackResolver, PlayerEvents, QueuedPlaylist, QueuedSong, SongMetadata};
+export type {
+  AgeRestrictedFallbackResolver,
+  PlayerEvents,
+  QueueChangeReason,
+  QueuedPlaylist,
+  QueuedSong,
+  QueuedSongInput,
+  RequestSource,
+  SongMetadata,
+  TrackChangeReason,
+};
 
 type PlayerPlaybackAttemptContext = PlaybackAttemptContext<QueuedSong, VoiceConnection>;
 
-export default class {
+/** Timestamps clients interpolate from, instead of a server-pushed playback position. */
+export interface PlaybackAnchor {
+  /**
+   * Epoch ms the current track would have started at to be where it is now. Stable
+   * between changes: set once when playback starts and once per seek, and shifted
+   * by the paused duration on resume. Null when nothing is loaded.
+   */
+  trackStartedAt: number | null;
+  /** Epoch ms playback paused, or null while playing. positionMs = (pausedAt ?? now) - trackStartedAt. */
+  pausedAt: number | null;
+}
+
+export default class Player extends EventEmitter {
   public voiceConnection: VoiceConnection | null = null;
   public status = STATUS.PAUSED;
   public guildId: string;
-  public loopCurrentSong = false;
-  public loopCurrentQueue = false;
   private currentChannel: VoiceChannel | undefined;
+  private loopCurrentSongValue = false;
+  private loopCurrentQueueValue = false;
+  private trackStartedAtEpochMs: number | null = null;
+  private pausedAtEpochMs: number | null = null;
   private queue: QueuedSong[] = [];
   private queuePosition = 0;
   private audioPlayer: AudioPlayer | null = null;
@@ -72,6 +102,7 @@ export default class {
   private hasRegisteredVoiceActivityListener = false;
 
   constructor(fileCache: FileCacheProvider, guildId: string, ageRestrictedFallbackResolver?: AgeRestrictedFallbackResolver) {
+    super();
     this.fileCache = fileCache;
     this.guildId = guildId;
     this.ageRestrictedFallbackResolver = ageRestrictedFallbackResolver;
@@ -80,6 +111,72 @@ export default class {
       queueEntryVersion: this.getCurrentQueueEntryId(),
       currentConnection: this.voiceConnection,
     }));
+  }
+
+  get loopCurrentSong(): boolean {
+    return this.loopCurrentSongValue;
+  }
+
+  set loopCurrentSong(value: boolean) {
+    if (this.loopCurrentSongValue === value) {
+      return;
+    }
+
+    this.loopCurrentSongValue = value;
+    this.emit('loopChange', this.loopCurrentSongValue, this.loopCurrentQueueValue);
+  }
+
+  get loopCurrentQueue(): boolean {
+    return this.loopCurrentQueueValue;
+  }
+
+  set loopCurrentQueue(value: boolean) {
+    if (this.loopCurrentQueueValue === value) {
+      return;
+    }
+
+    this.loopCurrentQueueValue = value;
+    this.emit('loopChange', this.loopCurrentSongValue, this.loopCurrentQueueValue);
+  }
+
+  on<E extends keyof PlayerEvents>(event: E, listener: PlayerEvents[E]): this {
+    return super.on(event, listener as (...args: unknown[]) => void);
+  }
+
+  once<E extends keyof PlayerEvents>(event: E, listener: PlayerEvents[E]): this {
+    return super.once(event, listener as (...args: unknown[]) => void);
+  }
+
+  off<E extends keyof PlayerEvents>(event: E, listener: PlayerEvents[E]): this {
+    return super.off(event, listener as (...args: unknown[]) => void);
+  }
+
+  emit<E extends keyof PlayerEvents>(event: E, ...args: Parameters<PlayerEvents[E]>): boolean {
+    return super.emit(event, ...args);
+  }
+
+  /**
+   * Timestamps for clients to interpolate playback position from. Derived from the
+   * existing playback lifecycle, not a second copy of `positionInSeconds`.
+   */
+  getPlaybackAnchor(): PlaybackAnchor {
+    return {
+      trackStartedAt: this.trackStartedAtEpochMs,
+      pausedAt: this.pausedAtEpochMs,
+    };
+  }
+
+  getVoiceChannelId(): string | null {
+    return this.currentChannel?.id ?? null;
+  }
+
+  isDucking(): boolean {
+    return this.voiceActivityVolumeTarget !== undefined;
+  }
+
+  /** Volume the user asked for, ignoring any active ducking. */
+  getRequestedVolume(): number {
+    return this.volumeBeforeVoiceActivity ?? this.volume ?? this.defaultVolume;
   }
 
   async connect(channel: VoiceChannel): Promise<void> {
@@ -142,6 +239,8 @@ export default class {
 
       throw new Error(`Failed to connect to the voice channel (last state: ${status}, rejoin attempts: ${voiceConnection.rejoinAttempts}, recent states: ${stateTransitions.join(' -> ')}).`);
     }
+
+    this.emit('connectionChange', true);
   }
 
   disconnect(): void {
@@ -165,6 +264,8 @@ export default class {
       this.volumeBeforeVoiceActivity = undefined;
       this.voiceActivityVolumeTarget = undefined;
       this.hasRegisteredVoiceActivityListener = false;
+
+      this.emit('connectionChange', false);
     }
   }
 
@@ -192,7 +293,8 @@ export default class {
     }
 
     this.playbackAttempts.invalidate();
-    this.status = STATUS.PAUSED;
+    this.markPlaybackPaused();
+    this.setStatus(STATUS.PAUSED);
 
     if (this.audioPlayer) {
       this.audioPlayer.pause();
@@ -201,10 +303,10 @@ export default class {
     this.stopTrackingPosition();
   }
 
-  async forward(skip: number): Promise<void> {
+  async forward(skip: number, reason: TrackChangeReason = 'advance'): Promise<void> {
     const originalQueuePosition = this.queuePosition;
     const originalQueueEntryVersion = this.currentQueueEntryVersion;
-    this.manualForward(skip);
+    this.manualForward(skip, reason);
     const destinationSong = this.getCurrent();
     const destinationQueueEntryVersion = this.currentQueueEntryVersion;
     let destinationPlayback: PlayerPlaybackAttemptContext | null = null;
@@ -233,6 +335,7 @@ export default class {
       if (failedTransitionStillOwnsDestination) {
         this.queuePosition = originalQueuePosition;
         this.currentQueueEntryVersion = originalQueueEntryVersion;
+        this.emit('trackChange', 'replaced');
       }
 
       throw error;
@@ -288,6 +391,7 @@ export default class {
       return;
     }
 
+    const wasDucking = this.voiceActivityVolumeTarget !== undefined;
     const speakingUsers = this.channelToSpeakingUsers.get(this.currentChannel.id);
     if (speakingUsers && speakingUsers.size > 0) {
       if (this.volumeBeforeVoiceActivity === undefined) {
@@ -296,11 +400,19 @@ export default class {
 
       this.voiceActivityVolumeTarget = turnDownVolumeWhenPeopleSpeakTarget;
       this.setAudioPlayerVolume(turnDownVolumeWhenPeopleSpeakTarget);
+
+      if (!wasDucking) {
+        this.emit('duckingChange', true, turnDownVolumeWhenPeopleSpeakTarget);
+      }
     } else if (this.volumeBeforeVoiceActivity !== undefined) {
       const {volumeBeforeVoiceActivity} = this;
       this.volumeBeforeVoiceActivity = undefined;
       this.voiceActivityVolumeTarget = undefined;
       this.setAudioPlayerVolume(volumeBeforeVoiceActivity);
+
+      if (wasDucking) {
+        this.emit('duckingChange', false, volumeBeforeVoiceActivity);
+      }
     }
   }
 
@@ -308,12 +420,14 @@ export default class {
     return (this.queuePosition + skip - 1) < this.queue.length;
   }
 
-  manualForward(skip: number): void {
+  manualForward(skip: number, reason: TrackChangeReason = 'advance'): void {
     if (this.canGoForward(skip)) {
       this.queuePosition += skip;
       this.currentQueueEntryVersion++;
       this.positionInSeconds = 0;
       this.stopTrackingPosition();
+      this.clearPlaybackAnchor();
+      this.emit('trackChange', reason);
     } else {
       throw new Error('No songs in queue to forward to.');
     }
@@ -329,6 +443,8 @@ export default class {
       this.currentQueueEntryVersion++;
       this.positionInSeconds = 0;
       this.stopTrackingPosition();
+      this.clearPlaybackAnchor();
+      this.emit('trackChange', 'back');
 
       if (this.status !== STATUS.PAUSED) {
         await this.play();
@@ -358,27 +474,130 @@ export default class {
     return this.queue.slice(this.queuePosition + 1);
   }
 
-  add(song: QueuedSong, {immediate = false, immediateOffset = 0} = {}): void {
+  /**
+   * The whole backing array: already-played tracks, the current one, and upcoming.
+   * Unlike {@link getQueue}, nothing is sliced off.
+   */
+  getTracks(): QueuedSong[] {
+    return [...this.queue];
+  }
+
+  /** Cursor into {@link getTracks}, or -1 when there is no current track. */
+  getCurrentIndex(): number {
+    return this.getCurrent() === null ? -1 : this.queuePosition;
+  }
+
+  /**
+   * Finds a queue entry by its {@link QueuedSong.id}.
+   *
+   * @returns absolute index into the backing array, or -1. Note this is *not* the
+   * queue-relative position {@link removeFromQueue} and {@link move} take.
+   */
+  findIndexById(id: string): number {
+    return this.queue.findIndex(song => song.id === id);
+  }
+
+  /** The queue entry with this ID, or null. */
+  findById(id: string): QueuedSong | null {
+    return this.queue.find(song => song.id === id) ?? null;
+  }
+
+  /**
+   * Converts an absolute index into the 1-based, current-track-relative position that
+   * {@link removeFromQueue} and {@link move} take — the same numbering `/remove` and
+   * `/move` show in Discord. Values below 1 refer to the current track or history.
+   */
+  toQueuePosition(index: number): number {
+    return index - this.queuePosition;
+  }
+
+  /**
+   * Removes one entry by absolute index.
+   *
+   * {@link removeFromQueue} is queue-relative and drives `/remove`; this addresses the
+   * whole backing array so the app can remove by ID wherever the entry sits. The cursor
+   * follows when an earlier entry goes, so the current track stays current.
+   */
+  removeAt(index: number): void {
+    if (index < 0 || index >= this.queue.length) {
+      throw new Error('Remove index is outside the range of the queue.');
+    }
+
+    this.removeByIds([this.queue[index].id]);
+  }
+
+  /**
+   * Atomically resolves and removes stable queue-entry IDs in the current synchronous
+   * turn. Unknown IDs fail before any mutation, and deleting history keeps the current
+   * entry selected.
+   */
+  removeByIds(ids: string[]): QueuedSong[] {
+    const uniqueIds = [...new Set(ids)];
+    const indexed = uniqueIds.map(id => ({id, index: this.findIndexById(id)}));
+
+    if (indexed.some(({index}) => index === -1)) {
+      throw new Error('Queue entry is no longer available.');
+    }
+
+    const removed = indexed.map(({index}) => this.queue[index]);
+    const indexes = indexed.map(({index}) => index).sort((a, b) => b - a);
+
+    for (const index of indexes) {
+      this.queue.splice(index, 1);
+
+      if (index < this.queuePosition) {
+        this.queuePosition--;
+      }
+    }
+
+    if (indexes.length > 0) {
+      this.emit('queueChange', 'remove');
+    }
+
+    return removed;
+  }
+
+  /**
+   * Queues a song and returns the entry that was actually stored.
+   *
+   * The stored entry is a *copy* carrying a freshly assigned {@link QueuedSong.id}, not
+   * the object passed in — queue-loop re-adds the currently playing entry, and mutating
+   * it in place would give two queue positions the same identity.
+   */
+  add(song: QueuedSongInput, {immediate = false, immediateOffset = 0} = {}): QueuedSong {
     const currentSong = this.getCurrent();
+    // Assigned here rather than by callers so no enqueue path can produce an entry the
+    // app API cannot address.
+    const entry: QueuedSong = {...song, id: randomUUID()};
 
     if (immediate) {
       // Add as the next song to be played
       const insertAt = this.queuePosition + immediateOffset + 1;
-      this.queue = [...this.queue.slice(0, insertAt), song, ...this.queue.slice(insertAt)];
+      this.queue = [...this.queue.slice(0, insertAt), entry, ...this.queue.slice(insertAt)];
     } else {
       // Add to end of queue
-      this.queue.push(song);
+      this.queue.push(entry);
     }
 
-    if (this.getCurrent() !== currentSong) {
+    const didCurrentChange = this.getCurrent() !== currentSong;
+    if (didCurrentChange) {
       this.currentQueueEntryVersion++;
     }
+
+    this.emit('queueChange', 'add');
+
+    if (didCurrentChange) {
+      this.emit('trackChange', 'replaced');
+    }
+
+    return entry;
   }
 
   shuffle(): void {
     const shuffledSongs = shuffle(this.queue.slice(this.queuePosition + 1));
 
     this.queue = [...this.queue.slice(0, this.queuePosition + 1), ...shuffledSongs];
+    this.emit('queueChange', 'shuffle');
   }
 
   clear(): void {
@@ -393,15 +612,25 @@ export default class {
 
     this.queuePosition = 0;
     this.queue = newQueue;
+    this.emit('queueChange', 'clear');
   }
 
   removeFromQueue(index: number, amount = 1): void {
-    this.queue.splice(this.queuePosition + index, amount);
+    // Discord commands remain position-based, but positions are resolved to stable IDs
+    // and mutated in the same synchronous turn so no later operation can target a track
+    // that slid into the requested slot.
+    const ids = this.getQueue()
+      .slice(index - 1, (index - 1) + amount)
+      .map(song => song.id);
+
+    this.removeByIds(ids);
   }
 
   removeCurrent(): void {
     this.queue = [...this.queue.slice(0, this.queuePosition), ...this.queue.slice(this.queuePosition + 1)];
     this.currentQueueEntryVersion++;
+    this.emit('queueChange', 'remove');
+    this.emit('trackChange', 'replaced');
   }
 
   queueSize(): number {
@@ -417,6 +646,9 @@ export default class {
     this.queuePosition = 0;
     this.queue = [];
     this.currentQueueEntryVersion++;
+    this.clearPlaybackAnchor();
+    this.emit('queueChange', 'stop');
+    this.emit('trackChange', 'replaced');
   }
 
   move(from: number, to: number): QueuedSong {
@@ -424,9 +656,29 @@ export default class {
       throw new Error('Move index is outside the range of the queue.');
     }
 
-    this.queue.splice(this.queuePosition + to, 0, this.queue.splice(this.queuePosition + from, 1)[0]);
+    const entry = this.getQueue()[from - 1];
 
-    return this.queue[this.queuePosition + to];
+    if (!entry) {
+      throw new Error('Move index is outside the range of the queue.');
+    }
+
+    return this.moveById(entry.id, to);
+  }
+
+  /** Moves one upcoming entry by stable ID to a 1-based upcoming position. */
+  moveById(id: string, to: number): QueuedSong {
+    const index = this.findIndexById(id);
+    const from = this.toQueuePosition(index);
+
+    if (index === -1 || from < 1 || to < 1 || to > this.queueSize()) {
+      throw new Error('Move index is outside the range of the queue.');
+    }
+
+    const [entry] = this.queue.splice(index, 1);
+    this.queue.splice(this.queuePosition + to, 0, entry);
+    this.emit('queueChange', 'move');
+
+    return entry;
   }
 
   setVolume(level: number): void {
@@ -439,6 +691,8 @@ export default class {
       this.volumeBeforeVoiceActivity = level;
       this.setAudioPlayerVolume(this.voiceActivityVolumeTarget);
     }
+
+    this.emit('volumeChange', level);
   }
 
   getVolume(): number {
@@ -447,7 +701,8 @@ export default class {
   }
 
   private async seekWithAttempt(positionSeconds: number, attempt: PlaybackAttemptToken): Promise<void> {
-    this.status = STATUS.PAUSED;
+    this.markPlaybackPaused();
+    this.setStatus(STATUS.PAUSED);
 
     const currentSong = this.getCurrent();
     const currentQueueEntryVersion = this.getCurrentQueueEntryId();
@@ -503,9 +758,10 @@ export default class {
     this.attachListeners();
     this.startTrackingPosition(positionSeconds);
 
-    this.status = STATUS.PLAYING;
     this.nowPlaying = currentSong;
     this.nowPlayingQueueEntryVersion = currentQueueEntryVersion;
+    this.setStatus(STATUS.PLAYING);
+    this.emit('seek');
   }
 
   private async playWithAttempt(attempt: PlaybackAttemptToken, allowAgeRestrictedFallback: boolean): Promise<void> {
@@ -547,8 +803,8 @@ export default class {
       && this.currentQueueEntryVersion === this.nowPlayingQueueEntryVersion) {
       if (this.audioPlayer) {
         this.audioPlayer.unpause();
-        this.status = STATUS.PLAYING;
         this.startTrackingPosition();
+        this.setStatus(STATUS.PLAYING);
         return;
       }
 
@@ -583,10 +839,10 @@ export default class {
 
       this.attachListeners();
 
-      this.status = STATUS.PLAYING;
       this.nowPlaying = currentSong;
       this.nowPlayingQueueEntryVersion = currentQueueEntryVersion;
       this.startTrackingPosition(0);
+      this.setStatus(STATUS.PLAYING);
     } catch (error: unknown) {
       await this.handlePlaybackError(
         error,
@@ -693,9 +949,52 @@ export default class {
     });
   }
 
+  private setStatus(status: STATUS): void {
+    const oldStatus = this.status;
+    if (oldStatus === status) {
+      return;
+    }
+
+    this.status = status;
+    this.emit('statusChange', oldStatus, status);
+  }
+
+  /** Playback (re)started at a known offset: rebase the anchor onto it. */
+  private markPlaybackStarted(offsetSeconds: number): void {
+    this.trackStartedAtEpochMs = Date.now() - (offsetSeconds * 1000);
+    this.pausedAtEpochMs = null;
+  }
+
+  /** Resumed from a pause: slide the anchor forward by however long we were paused. */
+  private markPlaybackResumed(): void {
+    if (this.trackStartedAtEpochMs === null) {
+      this.markPlaybackStarted(this.positionInSeconds);
+      return;
+    }
+
+    if (this.pausedAtEpochMs !== null) {
+      this.trackStartedAtEpochMs += Date.now() - this.pausedAtEpochMs;
+      this.pausedAtEpochMs = null;
+    }
+  }
+
+  private markPlaybackPaused(): void {
+    if (this.trackStartedAtEpochMs !== null && this.pausedAtEpochMs === null) {
+      this.pausedAtEpochMs = Date.now();
+    }
+  }
+
+  private clearPlaybackAnchor(): void {
+    this.trackStartedAtEpochMs = null;
+    this.pausedAtEpochMs = null;
+  }
+
   private startTrackingPosition(initalPosition?: number): void {
-    if (initalPosition !== undefined) {
+    if (initalPosition === undefined) {
+      this.markPlaybackResumed();
+    } else {
       this.positionInSeconds = initalPosition;
+      this.markPlaybackStarted(initalPosition);
     }
 
     if (this.playPositionInterval) {
@@ -768,7 +1067,7 @@ export default class {
   }
 
   private async advancePastUnplayableTrack(): Promise<void> {
-    this.manualForward(1);
+    this.manualForward(1, 'unplayable-skip');
 
     if (!this.getCurrent()) {
       await this.finishQueue();
@@ -811,11 +1110,16 @@ export default class {
     const {queuePosition} = this;
     const replacement: QueuedSong = {
       ...fallback,
+      // Same queue entry, different media behind it: keeping the ID keeps the client's
+      // list key stable and lets an in-flight remove still address it.
+      id: song.id,
       playlist: song.playlist,
       addedInChannelId: song.addedInChannelId,
       requestedBy: song.requestedBy,
+      requestSource: song.requestSource,
     };
     this.queue[queuePosition] = replacement;
+    this.emit('trackChange', 'replaced');
     const replacementPlayback = this.playbackAttempts.capture(
       attempt,
       replacement,
@@ -831,6 +1135,7 @@ export default class {
       if (this.playbackAttempts.owns(replacementPlayback)
         && this.queue[queuePosition] === replacement) {
         this.queue[queuePosition] = song;
+        this.emit('trackChange', 'replaced');
       }
 
       throw error;
@@ -861,7 +1166,7 @@ export default class {
         return;
       }
 
-      await this.forward(1);
+      await this.forward(1, 'auto-advance');
       const currentSong = this.getCurrent();
       if (!currentSong) {
         return;
@@ -881,7 +1186,8 @@ export default class {
   private async finishQueue(): Promise<void> {
     this.playbackAttempts.invalidate();
     this.stopTrackingPosition();
-    this.status = STATUS.IDLE;
+    this.clearPlaybackAnchor();
+    this.setStatus(STATUS.IDLE);
     this.stopAudioPlayer(true);
 
     const settings = await getGuildSettings(this.guildId);

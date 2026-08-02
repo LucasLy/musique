@@ -49,3 +49,56 @@ model FavoriteQuery {
 
   @@unique([guildId, name])
 }
+
+/// A logged-in app user. Created by the Discord OAuth2 callback, and the only thing a
+/// session token resolves to.
+///
+/// Deliberately stores the minimum Discord gives us for the `identify` scope: user ID,
+/// display name, avatar. No email, and **no Discord access or refresh token** — those are
+/// used once during the exchange and dropped, so a database leak cannot be replayed
+/// against Discord on the user's behalf.
+///
+/// Tokens are stored only as SHA-256 hashes. The plaintext exists exactly once, in the
+/// response that issues it.
+model AppSession {
+  /// Public half of the token (`<id>.<secret>`), so lookup is an indexed point read
+  /// rather than a scan over every session's hash.
+  id               String    @id
+  discordUserId    String
+  displayName      String
+  avatarUrl        String?
+  /// SHA-256 of the full session token.
+  tokenHash        String    @unique
+  /// SHA-256 of the current refresh token. Rotated on every refresh.
+  refreshTokenHash String    @unique
+  expiresAt        DateTime
+  refreshExpiresAt DateTime
+  /// Set to revoke. Revoked sessions are rejected immediately and their live sockets closed.
+  revokedAt        DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([discordUserId])
+  @@index([expiresAt])
+  @@index([refreshExpiresAt])
+}
+
+/// Grants one capability to one Discord role in one guild.
+///
+/// Grant-only by design: a member's capabilities are the union of the built-in defaults
+/// and every row matching a role they hold. There is no deny row, so adding a role can
+/// never take permissions away and precedence between conflicting rules never arises.
+///
+/// A fresh guild has no rows at all — defaults live in code (see `src/api/auth/capabilities.ts`).
+model GuildRoleCapability {
+  id         Int      @id @default(autoincrement())
+  guildId    String
+  /// Discord role ID (snowflake). The @everyone role shares the guild's own ID.
+  roleId     String
+  /// One of the `Capability` values in `src/api/protocol.ts`.
+  capability String
+  createdAt  DateTime @default(now())
+
+  @@unique([guildId, roleId, capability])
+  @@index([guildId])
+}

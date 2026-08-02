@@ -129,6 +129,7 @@
     "spotify-web-api-node": "^5.0.2",
     "sync-fetch": "^0.3.1",
     "tsx": "3.8.2",
+    "ws": "^8.20.0",
     "xbytes": "^1.7.0",
     "ytsr": "^3.8.4"
   },

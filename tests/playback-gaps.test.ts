@@ -569,9 +569,8 @@ describe('PLAY-14 unplayable queue continuation preservation', () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const {getStream, player} = makeReadyPlayer();
     const unavailable = makeQueuedSong('Unavailable');
-    const next = makeQueuedSong('Next playable');
     player.add(unavailable);
-    player.add(next);
+    const next = player.add(makeQueuedSong('Next playable'));
     getStream
       .mockRejectedValueOnce(playbackError)
       .mockResolvedValueOnce(Readable.from([]));
@@ -580,7 +579,7 @@ describe('PLAY-14 unplayable queue continuation preservation', () => {
     await player.play();
 
     expect(manualForward).toHaveBeenCalledOnce();
-    expect(manualForward).toHaveBeenCalledWith(1);
+    expect(manualForward).toHaveBeenCalledWith(1, 'unplayable-skip');
     expect(player.getCurrent()).toBe(next);
     expect(player.getQueue()).toEqual([]);
     expect(player.status).toBe(STATUS.PLAYING);
@@ -616,13 +615,14 @@ describe('PLAY-14 unplayable queue continuation preservation', () => {
     const current = makeQueuedSong('Current');
     player.add(current);
     player.add(makeQueuedSong('Must remain upcoming'));
+    const currentEntry = player.getCurrent();
     getStream.mockRejectedValueOnce(extractionError);
     const manualForward = vi.spyOn(player, 'manualForward');
 
     await expect(player.play()).rejects.toBe(extractionError);
 
     expect(manualForward).not.toHaveBeenCalled();
-    expect(player.getCurrent()).toBe(current);
+    expect(player.getCurrent()).toBe(currentEntry);
     expect(player.getQueue().map(song => song.title)).toEqual(['Must remain upcoming']);
     expect(player.status).toBe(STATUS.PAUSED);
   });
@@ -681,7 +681,7 @@ describe('CTRL-20 audio-idle advance preservation', () => {
     });
     const {createReadStream, player} = makeProductionStreamPlayer();
     const current = makeQueuedSong('Current');
-    player.add(current);
+    const currentEntry = player.add(current);
     player.add(makeQueuedSong('Upcoming'));
     const send = vi.fn().mockResolvedValue(undefined);
     Object.assign(player, {currentChannel: {send}});
@@ -700,7 +700,7 @@ describe('CTRL-20 audio-idle advance preservation', () => {
     await player.play();
     await flushAsyncWork();
 
-    expect(player.getCurrent()).toBe(current);
+    expect(player.getCurrent()).toBe(currentEntry);
     expect(player.getQueue().map(song => song.title)).toEqual(['Upcoming']);
     expect(createReadStream).toHaveBeenCalledTimes(2);
     expect(send).not.toHaveBeenCalled();
@@ -709,7 +709,7 @@ describe('CTRL-20 audio-idle advance preservation', () => {
   it('preserves same-entry paused resume on the current audio player', async () => {
     const {createReadStream, player} = makeProductionStreamPlayer();
     const current = makeQueuedSong('Current');
-    player.add(current);
+    const currentEntry = player.add(current);
     player.add(makeQueuedSong('Upcoming'));
     await player.play();
     const audioPlayer = getPrivatePlayer(player).audioPlayer!;
@@ -717,7 +717,7 @@ describe('CTRL-20 audio-idle advance preservation', () => {
     player.pause();
     await player.play();
 
-    expect(player.getCurrent()).toBe(current);
+    expect(player.getCurrent()).toBe(currentEntry);
     expect(player.getQueue().map(song => song.title)).toEqual(['Upcoming']);
     expect(player.status).toBe(STATUS.PLAYING);
     expect(getPrivatePlayer(player).audioPlayer).toBe(audioPlayer);
@@ -753,7 +753,7 @@ describe('CTRL-20 audio-idle advance preservation', () => {
   it('restarts the same entry from zero when song loop is enabled', async () => {
     const {getStream, player} = makeReadyPlayer();
     const repeated = makeQueuedSong('Repeated');
-    player.add(repeated);
+    const repeatedEntry = player.add(repeated);
     await player.play();
     const entryId = player.getCurrentQueueEntryId();
     await vi.advanceTimersByTimeAsync(4_000);
@@ -765,12 +765,12 @@ describe('CTRL-20 audio-idle advance preservation', () => {
       {status: 'idle'},
     );
 
-    expect(player.getCurrent()).toBe(repeated);
+    expect(player.getCurrent()).toBe(repeatedEntry);
     expect(player.getCurrentQueueEntryId()).toBe(entryId);
     expect(player.getPosition()).toBe(0);
     expect(player.status).toBe(STATUS.PLAYING);
     expect(getStream).toHaveBeenCalledTimes(2);
-    expect(getStream).toHaveBeenLastCalledWith(repeated, {seek: 0, to: 100});
+    expect(getStream).toHaveBeenLastCalledWith(repeatedEntry, {seek: 0, to: 100});
   });
 
   it('re-adds each naturally completed entry so queue loop cycles in order', async () => {
@@ -778,20 +778,24 @@ describe('CTRL-20 audio-idle advance preservation', () => {
     const first = makeQueuedSong('First');
     const second = makeQueuedSong('Second');
     player.add(first);
-    player.add(second);
+    const secondEntry = player.add(second);
     player.loopCurrentQueue = true;
     await player.play();
     const originalFirstEntryId = player.getCurrentQueueEntryId();
+    const firstTrackId = player.getCurrent()!.id;
 
     await getPrivatePlayer(player).onAudioPlayerIdle({status: 'playing'}, {status: 'idle'});
     const secondEntryId = player.getCurrentQueueEntryId();
-    expect(player.getCurrent()).toBe(second);
-    expect(player.getQueue()).toEqual([first]);
+    expect(player.getCurrent()).toBe(secondEntry);
+    expect(player.getQueue().map(song => song.title)).toEqual(['First']);
 
     await getPrivatePlayer(player).onAudioPlayerIdle({status: 'playing'}, {status: 'idle'});
 
-    expect(player.getCurrent()).toBe(first);
-    expect(player.getQueue()).toEqual([second]);
+    // The cycled entry is a fresh queue entry, so it carries a new track ID as well as
+            // a new queue-entry version.
+    expect(player.getCurrent()?.title).toBe('First');
+    expect(player.getCurrent()?.id).not.toBe(firstTrackId);
+    expect(player.getQueue().map(song => song.title)).toEqual(['Second']);
     expect(player.getCurrentQueueEntryId()).not.toBe(originalFirstEntryId);
     expect(player.getCurrentQueueEntryId()).not.toBe(secondEntryId);
     expect(player.status).toBe(STATUS.PLAYING);

@@ -252,7 +252,7 @@ describe('voice-state listener departure behavior', () => {
     const current = makeSong();
     const upcoming = {...makeSong(), title: 'Upcoming song'};
     player.voiceConnection = voiceConnection as never;
-    player.add(current);
+    const currentEntry = player.add(current);
     player.add(upcoming);
     mocks.containerGet.mockReturnValue({get: vi.fn(() => player)});
     const members = makeMembers(true, true);
@@ -263,8 +263,8 @@ describe('voice-state listener departure behavior', () => {
 
     expect(voiceConnection.destroy).toHaveBeenCalledOnce();
     expect(player.voiceConnection).toBeNull();
-    expect(player.getCurrent()).toBe(current);
-    expect(player.getQueue()).toEqual([upcoming]);
+    expect(player.getCurrent()).toBe(currentEntry);
+    expect(player.getQueue().map(song => song.title)).toEqual([upcoming.title]);
   });
 
   it('stays connected when at least one human listener remains', async () => {

@@ -321,6 +321,18 @@ describe('/remove', () => {
   });
 });
 
+describe('/move', () => {
+  it('preserves position-based Discord command arguments', async () => {
+    const move = vi.fn().mockReturnValue({title: 'Second'});
+    const {interaction, reply} = makeInteraction({integers: {from: 2, to: 1}});
+
+    await new Move(managerFor({move}) as never).execute(interaction);
+
+    expect(move).toHaveBeenCalledWith(2, 1);
+    expect(reply).toHaveBeenCalledWith('moved **Second** to position **1**');
+  });
+});
+
 describe('/stop', () => {
   for (const [name, status] of Object.entries(STATUS)) {
     it(`stops, disconnects, and clears a connected ${name} session`, async () => {

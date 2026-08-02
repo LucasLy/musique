@@ -9,6 +9,7 @@ export default class {
   private readonly guildPlayers: Map<string, Player>;
   private readonly fileCache: FileCacheProvider;
   private readonly youtubeAPI: YoutubeAPI;
+  private readonly playerCreatedListeners: Array<(player: Player) => void> = [];
 
   constructor(@inject(TYPES.FileCache) fileCache: FileCacheProvider,
     @inject(TYPES.Services.YoutubeAPI) youtubeAPI: YoutubeAPI) {
@@ -28,8 +29,24 @@ export default class {
       );
 
       this.guildPlayers.set(guildId, player);
+
+      for (const listener of this.playerCreatedListeners) {
+        listener(player);
+      }
     }
 
     return player;
+  }
+
+  /**
+   * Observe every player, including ones created later. Players are created lazily on
+   * first use, so a subscriber that only walked the current map would miss most guilds.
+   */
+  onPlayerCreated(listener: (player: Player) => void): void {
+    for (const player of this.guildPlayers.values()) {
+      listener(player);
+    }
+
+    this.playerCreatedListeners.push(listener);
   }
 }

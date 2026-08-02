@@ -214,12 +214,11 @@ describe('Player forward state transitions', () => {
 
   it('keeps a newer C transition when an older B stream resolves afterward', async () => {
     const {getStream, player} = makeReadyPlayer();
-    const first = makeSong('A');
-    const slowDestination = makeSong('B');
-    const newerDestination = makeSong('C');
-    player.add(first);
-    player.add(slowDestination);
-    player.add(newerDestination);
+    // add() returns the stored entry, which is a copy carrying its assigned ID — the
+    // object passed in is never the one in the queue.
+    const first = player.add(makeSong('A'));
+    const slowDestination = player.add(makeSong('B'));
+    const newerDestination = player.add(makeSong('C'));
     await player.play();
 
     const slowStream = makeTrackedStream();
@@ -262,12 +261,9 @@ describe('Player forward state transitions', () => {
 
   it('does not roll back a newer C transition when an older B stream rejects', async () => {
     const {getStream, player} = makeReadyPlayer();
-    const first = makeSong('A');
-    const slowDestination = makeSong('B');
-    const newerDestination = makeSong('C');
-    player.add(first);
-    player.add(slowDestination);
-    player.add(newerDestination);
+    const first = player.add(makeSong('A'));
+    const slowDestination = player.add(makeSong('B'));
+    const newerDestination = player.add(makeSong('C'));
     await player.play();
 
     const slowStreamStarted = makeDeferred<void>();
@@ -306,12 +302,9 @@ describe('Player forward state transitions', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const resolver = vi.fn().mockResolvedValue(null);
     const {getStream, player} = makeReadyPlayer(resolver);
-    const first = makeSong('A');
-    const slowDestination = makeSong('B');
-    const newerDestination = makeSong('C');
-    player.add(first);
-    player.add(slowDestination);
-    player.add(newerDestination);
+    const first = player.add(makeSong('A'));
+    const slowDestination = player.add(makeSong('B'));
+    const newerDestination = player.add(makeSong('C'));
     await player.play();
 
     const slowStreamStarted = makeDeferred<void>();
@@ -356,7 +349,7 @@ describe('Player playback attempt ownership', () => {
     const newerStream = makeTrackedStream();
     const olderStreamStarted = makeDeferred<void>();
     const olderStreamResult = makeDeferred<Readable>();
-    player.add(song);
+    const entry = player.add(song);
     getStream
       .mockImplementationOnce(() => {
         olderStreamStarted.resolve(undefined);
@@ -373,8 +366,8 @@ describe('Player playback attempt ownership', () => {
     await olderPlay;
 
     const state = getPrivateState(player);
-    expect(player.getCurrent()).toBe(song);
-    expect(state.nowPlaying).toBe(song);
+    expect(player.getCurrent()).toBe(entry);
+    expect(state.nowPlaying).toBe(entry);
     expect(state.nowPlayingQueueEntryVersion).toBe(player.getCurrentQueueEntryId());
     expect(state.audioPlayer).toBe(newerAudioPlayer);
     expect(state.audioResource?.sourceStream).toBe(newerStream.stream);
@@ -386,13 +379,15 @@ describe('Player same-URL entry identity', () => {
   it('exposes a distinct identity when a loop reuses the same song object as a new queue entry', () => {
     const player = new Player({} as never, GUILD_ID);
     const repeatedSong = makeSong('Looped entry');
-    player.add(repeatedSong);
+    const firstEntry = player.add(repeatedSong);
     const originalEntryIdentity = player.getCurrentQueueEntryId();
 
-    player.add(repeatedSong);
+    const secondEntry = player.add(repeatedSong);
     player.manualForward(1);
 
-    expect(player.getCurrent()).toBe(repeatedSong);
+    // Two adds of one song object produce two independent entries with distinct IDs.
+    expect(player.getCurrent()).toBe(secondEntry);
+    expect(secondEntry.id).not.toBe(firstEntry.id);
     expect(originalEntryIdentity).not.toBeNull();
     expect(typeof originalEntryIdentity).toBe('number');
     expect(player.getCurrentQueueEntryId()).not.toBe(originalEntryIdentity);
@@ -405,7 +400,7 @@ describe('Player same-URL entry identity', () => {
     const {getStream, player} = makeReadyPlayer();
     const firstSong = makeSong('First entry', {url: 'shared-video', length: 30});
     player.add(firstSong);
-    player.add(nextSong);
+    const nextEntry = player.add(nextSong);
 
     await player.play();
     await vi.advanceTimersByTimeAsync(4_000);
@@ -415,20 +410,20 @@ describe('Player same-URL entry identity', () => {
     player.manualForward(1);
     await player.play();
 
-    expect(player.getCurrent()).toBe(nextSong);
+    expect(player.getCurrent()).toBe(nextEntry);
     expect(player.getPosition()).toBe(0);
     expect(firstAudioPlayer.unpause).not.toHaveBeenCalled();
     expect(dependencyMocks.createAudioPlayer).toHaveBeenCalledTimes(2);
-    expect(getStream).toHaveBeenLastCalledWith(nextSong, {
-      seek: nextSong.offset,
-      to: nextSong.offset + nextSong.length,
+    expect(getStream).toHaveBeenLastCalledWith(nextEntry, {
+      seek: nextEntry.offset,
+      to: nextEntry.offset + nextEntry.length,
     });
   });
 
   it('recreates a disconnected same-entry stream at its retained position', async () => {
     const {getStream, player} = makeReadyPlayer();
     const song = makeSong('Resume me', {url: 'same-entry'});
-    player.add(song);
+    const entry = player.add(song);
 
     await player.play();
     await vi.advanceTimersByTimeAsync(7_000);
@@ -437,9 +432,9 @@ describe('Player same-URL entry identity', () => {
 
     await player.play();
 
-    expect(player.getCurrent()).toBe(song);
+    expect(player.getCurrent()).toBe(entry);
     expect(player.getPosition()).toBe(7);
-    expect(getStream).toHaveBeenLastCalledWith(song, {seek: 7, to: 100});
+    expect(getStream).toHaveBeenLastCalledWith(entry, {seek: 7, to: 100});
   });
 
   it('treats the same song object queued twice as two different entries', async () => {
@@ -592,14 +587,14 @@ describe('Player age-restricted fallback preservation', () => {
       url: 'restricted-id',
       playlist: {title: 'Requested playlist', source: 'playlist-id'},
     });
-    player.add(original);
+    const originalEntry = player.add(original);
     getStream
       .mockRejectedValueOnce(new YtDlpMediaUnavailableError('sign in to confirm your age', 'age-restricted'))
       .mockResolvedValueOnce(Readable.from([]));
 
     await player.play();
 
-    expect(resolver).toHaveBeenCalledWith(original);
+    expect(resolver).toHaveBeenCalledWith(originalEntry);
     expect(player.getCurrent()).toMatchObject({
       url: 'fallback-id',
       playlist: original.playlist,
@@ -622,7 +617,7 @@ describe('Player age-restricted fallback preservation', () => {
     const {getStream, player} = makeReadyPlayer(resolver);
     const loopedSong = makeSong('Age restricted', {url: 'restricted-id'});
     player.add(loopedSong);
-    player.add(loopedSong);
+    const loopedEntry = player.add(loopedSong);
     const firstEntryId = player.getCurrentQueueEntryId();
     getStream
       .mockRejectedValueOnce(new YtDlpMediaUnavailableError('sign in to confirm your age', 'age-restricted'))
@@ -638,7 +633,7 @@ describe('Player age-restricted fallback preservation', () => {
     await firstEntryPlay;
 
     const state = getPrivateState(player);
-    expect(player.getCurrent()).toBe(loopedSong);
+    expect(player.getCurrent()).toBe(loopedEntry);
     expect(player.getCurrentQueueEntryId()).toBe(loopedEntryId);
     expect(state.currentQueueEntryVersion).toBe(loopedEntryId);
     expect(player.status).toBe(STATUS.PAUSED);
@@ -669,7 +664,7 @@ describe('Player age-restricted fallback preservation', () => {
     const restricted = makeSong('Age restricted', {url: 'restricted-id'});
     const newerEntry = makeSong('Newer entry');
     player.add(restricted);
-    player.add(newerEntry);
+    const newerQueueEntry = player.add(newerEntry);
     readyPlayer.getStream.mockRejectedValueOnce(
       new YtDlpMediaUnavailableError('sign in to confirm your age', 'age-restricted'),
     );
@@ -677,7 +672,7 @@ describe('Player age-restricted fallback preservation', () => {
     await expect(player.play()).rejects.toBeInstanceOf(YtDlpMediaUnavailableError);
     await newerForward;
 
-    expect(player.getCurrent()).toBe(newerEntry);
+    expect(player.getCurrent()).toBe(newerQueueEntry);
     expect(player.status).toBe(STATUS.PAUSED);
     expect(player.getQueue()).toEqual([]);
     expect(readyPlayer.getStream).toHaveBeenCalledOnce();

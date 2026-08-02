@@ -42,6 +42,14 @@ import ThirdParty from './services/third-party.js';
 import FileCacheProvider from './services/file-cache.js';
 import KeyValueCacheProvider from './services/key-value-cache.js';
 
+// App control surface
+import ApiServer from './api/server.js';
+import ApiCommandHandler from './api/commands.js';
+import MemberResolver from './api/auth/member-resolver.js';
+import CapabilityResolver from './api/auth/capabilities.js';
+import SessionStore from './api/auth/sessions.js';
+import DiscordOAuth from './api/auth/oauth.js';
+
 const container = new Container();
 
 // Intents
@@ -103,5 +111,38 @@ if (config.SPOTIFY_CLIENT_ID !== '' && config.SPOTIFY_CLIENT_SECRET !== '') {
 // Static libraries
 container.bind(TYPES.FileCache).to(FileCacheProvider);
 container.bind(TYPES.KeyValueCache).to(KeyValueCacheProvider);
+
+// App control surface. Bound lazily so the HTTP/WS server is only constructed when the
+// API is actually enabled.
+container.bind<ApiServer>(TYPES.ApiServer).toDynamicValue(context => {
+  const client = context.container.get<Client>(TYPES.Client);
+  const playerManager = context.container.get<PlayerManager>(TYPES.Managers.Player);
+  const addQueryToQueue = context.container.get<AddQueryToQueue>(TYPES.Services.AddQueryToQueue);
+  const apiConfig = context.container.get<ConfigProvider>(TYPES.Config);
+
+  const members = new MemberResolver(client);
+  const capabilities = new CapabilityResolver();
+
+  return new ApiServer({
+    options: {
+      port: apiConfig.API_PORT,
+      host: apiConfig.API_HOST,
+      webRedirectUrl: apiConfig.APP_WEB_REDIRECT_URL,
+      desktopRedirectUrl: apiConfig.APP_DESKTOP_REDIRECT_URL,
+    },
+    client,
+    playerManager,
+    handler: new ApiCommandHandler({client, playerManager, addQueryToQueue, members, capabilities}),
+    sessions: new SessionStore({
+      ttlSeconds: apiConfig.SESSION_TTL_SECONDS,
+      refreshTtlSeconds: apiConfig.SESSION_REFRESH_TTL_SECONDS,
+    }),
+    oauth: new DiscordOAuth({
+      clientId: apiConfig.DISCORD_CLIENT_ID,
+      clientSecret: apiConfig.DISCORD_CLIENT_SECRET,
+      publicUrl: apiConfig.API_PUBLIC_URL,
+    }),
+  });
+}).inSingletonScope();
 
 export default container;

@@ -1,9 +1,10 @@
-import {ChatInputCommandInteraction, GuildMember} from 'discord.js';
+import {ChatInputCommandInteraction, GuildMember, Snowflake, VoiceChannel} from 'discord.js';
 import {inject, injectable} from 'inversify';
 import shuffle from 'array-shuffle';
+import {Setting} from '@prisma/client';
 import {TYPES} from '../types.js';
 import GetSongs from '../services/get-songs.js';
-import {MediaSource, SongMetadata, STATUS} from './player.js';
+import Player, {MediaSource, RequestSource, SongMetadata, STATUS} from './player.js';
 import PlayerManager from '../managers/player.js';
 import {buildPlayingMessageEmbed} from '../utils/build-embed.js';
 import {getMemberVoiceChannel, getMostPopularVoiceChannel} from '../utils/channels.js';
@@ -16,6 +17,39 @@ import {ONE_HOUR_IN_SECONDS} from '../utils/constants.js';
 const isSameQueueEntry = (capturedId: number | null, currentId: number | null) => (
   capturedId !== null && capturedId === currentId
 );
+
+/**
+ * A request to enqueue tracks, with no Discord interaction attached. Both the slash
+ * command and the app API build one of these so there is a single implementation of
+ * resolve -> add -> connect -> play -> skip.
+ */
+export interface EnqueueRequest {
+  guildId: string;
+  query: string;
+  addToFrontOfQueue: boolean;
+  shuffleAdditions: boolean;
+  shouldSplitChapters: boolean;
+  skipCurrentTrack: boolean;
+  requestedBy: Snowflake;
+  requestSource: RequestSource;
+  addedInChannelId: Snowflake | null;
+  /**
+   * Resolved lazily, and only when the player is not already connected — callers with
+   * no voice state can throw here rather than having a channel guessed for them.
+   */
+  resolveVoiceChannel: () => VoiceChannel | Promise<VoiceChannel>;
+  /** Runs once guild settings are known, before the slow song lookup. */
+  onSettingsResolved?: (settings: Setting) => Promise<void>;
+  /** Runs when playback started from a cold connection, after the queue is populated. */
+  onPlaybackStarted?: (player: Player) => Promise<void>;
+}
+
+export interface EnqueueResult {
+  songs: SongMetadata[];
+  extraMsg: string;
+  statusMsg: string;
+  didSkipCurrentTrack: boolean;
+}
 
 @injectable()
 export default class AddQueryToQueue {
@@ -51,83 +85,35 @@ export default class AddQueryToQueue {
     interaction: ChatInputCommandInteraction;
   }): Promise<void> {
     const guildId = interaction.guild!.id;
-    const player = this.playerManager.get(guildId);
-    const currentQueueEntryId = player.getCurrentQueueEntryId();
-    const wasPlayingSong = currentQueueEntryId !== null;
 
+    // Resolved eagerly, exactly where it always was: a guild with no voice channels
+    // must still fail before deferReply so the error stays an ephemeral reply.
     const [targetVoiceChannel] = getMemberVoiceChannel(interaction.member as GuildMember) ?? getMostPopularVoiceChannel(interaction.guild!);
 
-    const settings = await getGuildSettings(guildId);
-
-    const {playlistLimit, queueAddResponseEphemeral} = settings;
-
-    await interaction.deferReply({ephemeral: queueAddResponseEphemeral});
-
-    let [newSongs, extraMsg] = await this.getSongs.getSongs(query, playlistLimit, shouldSplitChapters);
-
-    if (newSongs.length === 0) {
-      throw new Error('no songs found');
-    }
-
-    if (shuffleAdditions) {
-      newSongs = shuffle(newSongs);
-    }
-
-    if (this.config.ENABLE_SPONSORBLOCK) {
-      newSongs = await Promise.all(newSongs.map(this.skipNonMusicSegments.bind(this)));
-    }
-
-    newSongs.forEach((song, index) => {
-      player.add({
-        ...song,
-        addedInChannelId: interaction.channel!.id,
-        requestedBy: interaction.member!.user.id,
-      }, {
-        immediate: addToFrontOfQueue ?? false,
-        immediateOffset: index,
-      });
+    const enqueued = await this.enqueue({
+      guildId,
+      query,
+      addToFrontOfQueue,
+      shuffleAdditions,
+      shouldSplitChapters,
+      skipCurrentTrack,
+      requestedBy: interaction.member!.user.id,
+      requestSource: 'discord',
+      addedInChannelId: interaction.channel!.id,
+      resolveVoiceChannel: () => targetVoiceChannel,
+      onSettingsResolved: async ({queueAddResponseEphemeral}) => {
+        await interaction.deferReply({ephemeral: queueAddResponseEphemeral});
+      },
+      onPlaybackStarted: async player => {
+        await interaction.editReply({
+          embeds: [buildPlayingMessageEmbed(player)],
+        });
+      },
     });
 
+    const {songs: newSongs, statusMsg, didSkipCurrentTrack} = enqueued;
     const firstSong = newSongs[0];
-
-    let statusMsg = '';
-    let shouldShowPlayingEmbed = false;
-
-    if (player.voiceConnection === null) {
-      await player.connect(targetVoiceChannel);
-
-      // Resume / start playback
-      await player.play();
-
-      if (wasPlayingSong) {
-        statusMsg = 'resuming playback';
-      }
-
-      shouldShowPlayingEmbed = true;
-    } else if (player.status === STATUS.IDLE) {
-      // Player is idle, start playback instead
-      await player.play();
-    }
-
-    if (!player.getCurrent()) {
-      throw new Error('no playable songs found');
-    }
-
-    if (shouldShowPlayingEmbed) {
-      await interaction.editReply({
-        embeds: [buildPlayingMessageEmbed(player)],
-      });
-    }
-
-    let didSkipCurrentTrack = false;
-    if (skipCurrentTrack && isSameQueueEntry(currentQueueEntryId, player.getCurrentQueueEntryId())) {
-      try {
-        await player.forward(1);
-        didSkipCurrentTrack = true;
-      } catch (_: unknown) {
-        throw new Error('no song to skip to');
-      }
-    }
+    let {extraMsg} = enqueued;
 
     // Build response message
     if (statusMsg !== '') {
@@ -147,6 +133,99 @@ export default class AddQueryToQueue {
     } else {
       await interaction.editReply(`u betcha, **${firstSong.title}** and ${newSongs.length - 1} other songs were added to the queue${didSkipCurrentTrack ? ' and current track skipped' : ''}${extraMsg}`);
     }
+  }
+
+  /**
+   * The whole enqueue pipeline with no Discord interaction attached. Slash commands and
+   * app commands both land here, so the two surfaces cannot drift apart.
+   */
+  public async enqueue({
+    guildId,
+    query,
+    addToFrontOfQueue,
+    shuffleAdditions,
+    shouldSplitChapters,
+    skipCurrentTrack,
+    requestedBy,
+    requestSource,
+    addedInChannelId,
+    resolveVoiceChannel,
+    onSettingsResolved,
+    onPlaybackStarted,
+  }: EnqueueRequest): Promise<EnqueueResult> {
+    const player = this.playerManager.get(guildId);
+    const currentQueueEntryId = player.getCurrentQueueEntryId();
+    const wasPlayingSong = currentQueueEntryId !== null;
+
+    const settings = await getGuildSettings(guildId);
+    const {playlistLimit} = settings;
+
+    await onSettingsResolved?.(settings);
+
+    let [newSongs, extraMsg] = await this.getSongs.getSongs(query, playlistLimit, shouldSplitChapters);
+
+    if (newSongs.length === 0) {
+      throw new Error('no songs found');
+    }
+
+    if (shuffleAdditions) {
+      newSongs = shuffle(newSongs);
+    }
+
+    if (this.config.ENABLE_SPONSORBLOCK) {
+      newSongs = await Promise.all(newSongs.map(this.skipNonMusicSegments.bind(this)));
+    }
+
+    newSongs.forEach((song, index) => {
+      player.add({
+        ...song,
+        addedInChannelId,
+        requestedBy,
+        requestSource,
+      }, {
+        immediate: addToFrontOfQueue ?? false,
+        immediateOffset: index,
+      });
+    });
+
+    let statusMsg = '';
+    let shouldShowPlayingEmbed = false;
+
+    if (player.voiceConnection === null) {
+      await player.connect(await resolveVoiceChannel());
+
+      // Resume / start playback
+      await player.play();
+
+      if (wasPlayingSong) {
+        statusMsg = 'resuming playback';
+      }
+
+      shouldShowPlayingEmbed = true;
+    } else if (player.status === STATUS.IDLE) {
+      // Player is idle, start playback instead
+      await player.play();
+    }
+
+    if (!player.getCurrent()) {
+      throw new Error('no playable songs found');
+    }
+
+    if (shouldShowPlayingEmbed) {
+      await onPlaybackStarted?.(player);
+    }
+
+    let didSkipCurrentTrack = false;
+    if (skipCurrentTrack && isSameQueueEntry(currentQueueEntryId, player.getCurrentQueueEntryId())) {
+      try {
+        await player.forward(1);
+        didSkipCurrentTrack = true;
+      } catch (_: unknown) {
+        throw new Error('no song to skip to');
+      }
+    }
+
+    return {songs: newSongs, extraMsg, statusMsg, didSkipCurrentTrack};
   }
 
   private async skipNonMusicSegments(song: SongMetadata) {

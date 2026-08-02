@@ -261,14 +261,14 @@ describe('AddQueryToQueue skip semantics', () => {
 
     const request = addToQueue(service, interaction, {skip: true});
     await barrier.entered;
-    player.add(repeatedSong);
+    const repeatedEntry = player.add(repeatedSong);
     player.manualForward(1);
-    expect(player.getCurrent()).toBe(repeatedSong);
+    expect(player.getCurrent()).toBe(repeatedEntry);
 
     barrier.release();
     await request;
 
-    expect(player.getCurrent()).toBe(repeatedSong);
+    expect(player.getCurrent()).toBe(repeatedEntry);
     expect(player.getQueue().map(song => song.title)).toEqual(['New song']);
     expect(forward).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenLastCalledWith('u betcha, **New song** added to the queue');
